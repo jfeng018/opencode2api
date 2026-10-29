@@ -1,298 +1,587 @@
 # opencode2api
 
-`opencode2api` 是一个使用 Go 编写的 OpenCode Zen / Zen Go 协议代理。它对外提供标准 OpenAI 与 Anthropic API，并自动添加 OpenCode 客户端请求头。
+[English](README.md) | [简体中文](README.zh-CN.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
 
-主要功能：
+A Go gateway for **OpenCode Zen and Zen Go**. It exposes Chat Completions, Responses, and Anthropic Messages endpoints, translates between their native protocols, and manages upstream keys and proxies.
 
-- 支持 OpenAI Chat Completions、Responses 和 Models API
-- 支持 Anthropic Messages API
-- 支持普通响应和 SSE 流式响应
-- 支持文本、图片、thinking/reasoning、工具定义、工具调用和工具结果转换
-- 分离配置 Zen key 池与 Zen Go key 池
-- 支持无需上游 key 的 Zen 匿名模式，免费模型优先按代理出口 IP 轮换并可回退 Zen key
-- 模型同时存在于两个上游时按 `prefer` 配置优先使用 Go 或 Zen（默认 Go）
-- 支持直连、HTTP、HTTPS、SOCKS5 和 SOCKS5H 代理
-- 支持从文本文件读取代理池，并与配置内的代理合并、去重
-- `config.json` 支持 `//` 和 `/* ... */` 注释
-- 将 key 自动均衡绑定到代理，保持连接亲和性
-- 使用稳定会话哈希保持同一会话的 key/proxy 亲和性，并在节点故障时自动回退
-- 代理失败后自动迁移绑定，key 失败后进行短时冷却
-- 根据真实上游流量识别代理故障，并每 15 分钟通过 Cloudflare trace 并行复查异常代理
-- 为不同会话生成不同的 OpenCode 会话 ID，并支持 `x-opencode-session`、`x-session-id` 和 `conversation-id` 显式指定会话
-- 内置独立端口 WebUI，可管理配置、查看运行指标、key/proxy 状态与实时日志
-- WebUI 使用账号密码、服务端 session、HttpOnly Cookie、CSRF 与登录限速保护
-- WebUI 保存后原子写入配置并热切换 Gateway；无效配置不会影响当前流量
-- stdout 输出结构化 JSON 日志，最近事件与一小时滚动指标保存在有限内存中
+The executable includes the WebUI. Running the service requires no Node.js runtime or database.
 
-## API 路径
+## Capabilities
 
-| 方法 | 路径 | 协议 |
-| --- | --- | --- |
-| `GET` | `/v1/models` | OpenAI 模型列表 |
-| `POST` | `/v1/chat/completions` | OpenAI Chat Completions |
-| `POST` | `/v1/responses` | OpenAI Responses |
-| `POST` | `/v1/messages` | Anthropic Messages |
-| `GET` | `/healthz` | 健康检查 |
+- JSON and SSE responses across all three inference protocols.
+- Text, images, reasoning, function tools, tool calls, and tool results; file content where the target protocol can represent it.
+- Separate Zen and Go key pools, configurable tier preference, retries, and session affinity.
+- Optional anonymous Zen access with the OpenCode `public` credential.
+- Optional userspace Cloudflare WARP egress for free-model traffic, without TUN or root.
+- Direct, HTTP, HTTPS, SOCKS5, and SOCKS5H connections, including a proxy file.
+- Dynamic model discovery, native protocol metadata, and disk caches.
+- A separate management port with configuration editing, a Playground, diagnostics, token statistics, and live logs.
+- Configuration hot reload with validation before switching new requests to a replacement gateway.
+- Go subscription quota dashboard with remaining percentages, reset times, and available models.
+- Local API key creation, naming, enabling, disabling, and deletion with immediate updates.
+- Sticky `sota` / `sweet` model groups with ordering, failure fallback, streaming protection, and persisted state.
 
-`/healthz` 无需 API key，返回服务版本以及模型目录、Zen/Go key、匿名开关和代理池的汇总状态，不会暴露 key 或代理地址。模型目录尚未完成首次刷新、已经过期、没有可暴露模型或没有健康代理时返回 HTTP `503`；其余情况返回 `200`。
+See the [management console guide (Chinese)](docs/management.zh-CN.md) for the new pages and configuration.
 
-模型目录的过期阈值为 `models.refresh_seconds` 的两倍，且不低于 60 秒。刚启动时短暂返回 `503 starting` 属于正常现象，模型列表首次刷新成功后会变为 `200 ok`。
+## Sponsors
 
-## WebUI
+<table>
+  <tr>
+    <td width="190" align="center">
+      <a href="https://www.ipwo.net/?ref=githubopencode2api">
+        <img src="assets/IPWO.png" width="163" alt="IPWO">
+      </a>
+    </td>
+    <td>
+      <a href="https://www.ipwo.net/?ref=githubopencode2api">IPWO</a> residential proxies provide flexible network connectivity for AI development and API workflows, covering 195+ countries and regions with HTTP(S) and SOCKS5 support.<br>
+      Suitable for cross-region network testing, compliant data collection, and automated development. Dynamic, static, and unlimited proxy plans are available, with free testing and region selection. Discount code: <b>0200</b>.
+    </td>
+  </tr>
+</table>
 
-示例配置会在独立的 `8081` 端口启动管理界面：
+## Quick start
 
-```text
-http://服务器地址:8081
-```
-
-首次账号为 `admin`，密码来自 `webui.password`。服务第一次成功启动时会使用 Argon2id 将密码转换为带盐哈希，写入 `webui.password_hash`，并从配置中删除明文密码。请在首次登录后立即修改示例密码。
-
-WebUI 可查看最近一小时的请求率、成功率、状态码与延迟分位，监控活跃请求/流、模型、key 冷却和 proxy 健康状态；实时日志通过 SSE 推送。监控和最近日志仅保存在内存，服务重启后清空，stdout 日志仍可由 Docker 或日志平台收集。
-
-## 编译
-
-需要 Go 1.24 或更高版本。
-
-```bash
-go build -o opencode2api ./
-```
-
-## Docker Compose 部署
-
-服务器安装 Docker 与 Docker Compose 后，可以在克隆项目后直接启动：
+Download a binary from [GitHub Releases](https://github.com/jasonxu114514/opencode2api/releases), or build with **Go 1.24 or newer**:
 
 ```bash
 git clone https://github.com/jasonxu114514/opencode2api.git
 cd opencode2api
-docker compose up -d
+cp config.example.json config.json
+go build -o opencode2api ./cmd/opencode2api
 ```
 
+Before starting, edit `config.json`:
+
+1. Replace `server_keys` with your own local API key.
+2. Optionally supply Zen or Go keys. The example enables the anonymous free lane and leaves both upstream key arrays empty.
+3. Replace `webui.password`. The example enables the WebUI with username `admin`.
+
+```bash
+./opencode2api -config config.json
+```
+
+On Windows, use `Copy-Item config.example.json config.json`, build with `go build -o opencode2api.exe ./cmd/opencode2api`, then run `.\opencode2api.exe -config config.json`.
+
+The example listens on `127.0.0.1:8080` for the API and `0.0.0.0:8081` for the WebUI. Open `http://localhost:8081` locally. Restrict management access and use an HTTPS reverse proxy when accessing it over a network.
+
+Command-line options:
+
+| Option        | Default       | Purpose                            |
+| ------------- | ------------- | ---------------------------------- |
+| `-config`     | `config.json` | Configuration file path.           |
+| `-listen`     | Unset         | Override the API listen address.   |
+| `-web-listen` | Unset         | Override the WebUI listen address. |
+
+The configuration directory must be writable for password migration, configuration saves, and model caches.
+
+## Docker
+
+The published image is `ghcr.io/jasonxu114514/opencode2api`.
 
 ```bash
 cp config.example.json config.json
-# 编辑 server_keys、zen_keys/go_keys，并修改 webui.password
-docker compose restart
-```
-
-```bash
-curl http://127.0.0.1:8080/healthz
-# 浏览器打开 http://127.0.0.1:8081
+# Configure keys and replace the WebUI password before starting.
+docker compose up -d
 docker compose logs -f
 ```
 
-如需修改宿主机端口：
+Compose imports the host configuration into the `opencode2api-state` volume **only on first startup**. Subsequent changes should be made through the WebUI. To import an edited host configuration again:
 
 ```bash
-OPENCODE2API_PORT=18080 OPENCODE2API_WEBUI_PORT=18081 docker compose up -d
+docker compose cp config.json opencode2api:/var/lib/opencode2api/config.json
+docker compose restart
 ```
 
-## 配置
+The container runs the service as an unprivileged user. Compose uses a read-only root filesystem, a writable state volume, and a temporary `/tmp` filesystem.
 
-复制示例配置：
+WARP needs only outbound UDP (Cloudflare endpoint port `2408`), so the image's non-root, no-`NET_ADMIN` setup still works; do not switch to host networking or add `--cap-add` for it. If the container network blocks UDP, enabling WARP fails at startup.
+
+| Compose variable            | Default  | Effect                                            |
+| --------------------------- | -------- | ------------------------------------------------- |
+| `OPENCODE2API_VERSION`      | `latest` | Image tag. Pin a release tag for a fixed version. |
+| `OPENCODE2API_PORT`         | `8080`   | Host port mapped to container port 8080.          |
+| `OPENCODE2API_WEBUI_PORT`   | `8081`   | Host port mapped to container port 8081.          |
+| `OPENCODE2API_LISTEN`       | Unset    | Explicit container API listen override.           |
+| `OPENCODE2API_WEBUI_LISTEN` | Unset    | Explicit container WebUI listen override.         |
+
+The last two variables become `LISTEN_ADDRESS` and `WEBUI_LISTEN_ADDRESS` inside the container. Empty values defer to the configuration file. While initializing a configuration, the entrypoint changes the example API address `127.0.0.1:8080` to `0.0.0.0:8080` so published ports can reach it.
+
+Changing host ports does not change container listeners. If you change the internal API port, also update the port mapping and the image health check, which uses port 8080.
+
+For a local image:
 
 ```bash
-cp config.example.json config.json
+docker build -t opencode2api:local .
+docker volume create opencode2api-state
+docker run -d --name opencode2api \
+  -p 8080:8080 -p 8081:8081 \
+  -e CONFIG_SEED_PATH=/run/config/opencode2api.json \
+  -v "$(pwd)/config.json:/run/config/opencode2api.json:ro" \
+  -v opencode2api-state:/var/lib/opencode2api \
+  opencode2api:local
 ```
 
-然后编辑 `config.json`：
+A `proxyfile` used in Docker must also be available inside the container at the configured path.
+
+## API usage
+
+`server_keys` authenticate clients to this gateway. They are separate from `zen_keys` and `go_keys` and are never used as upstream credentials.
+
+Send `Authorization: Bearer YOUR_LOCAL_API_KEY` or `x-api-key: YOUR_LOCAL_API_KEY`. Health checks require no authentication.
+
+| Method | Path                   | Description                                               |
+| ------ | ---------------------- | --------------------------------------------------------- |
+| GET    | `/v1/models`           | Models that can be routed with the current configuration. |
+| POST   | `/v1/chat/completions` | Chat Completions.                                         |
+| POST   | `/v1/responses`        | Responses.                                                |
+| POST   | `/v1/messages`         | Anthropic Messages.                                       |
+| POST   | `/v1/systemone`        | System One structured decisions.                          |
+| GET    | `/healthz`             | Readiness and resource summary.                           |
+
+Discover an available model first:
+
+```bash
+curl http://localhost:8080/v1/models \
+  -H "Authorization: Bearer YOUR_LOCAL_API_KEY"
+```
+
+Replace `MODEL_ID` below with an ID from that response.
+
+**Chat Completions**
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_LOCAL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_ID","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+**Responses**
+
+```bash
+curl http://localhost:8080/v1/responses \
+  -H "Authorization: Bearer YOUR_LOCAL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_ID","input":"Hello"}'
+```
+
+**Anthropic Messages**
+
+```bash
+curl http://localhost:8080/v1/messages \
+  -H "x-api-key: YOUR_LOCAL_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_ID","max_tokens":512,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+For streaming, add `"stream": true` to the body and use `curl -N`. Responses include an `x-request-id` for correlation. API request bodies are limited to 32 MiB.
+
+**System One**
+
+```bash
+curl http://localhost:8080/v1/systemone \
+  -H "Authorization: Bearer YOUR_LOCAL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"MODEL_ID","state":"1 + 1 = 2","questions":{"arithmetic":{"type":"noul","instructions":"Is 1 + 1 equal to 2?"}}}'
+```
+
+System One pairs a free-form state with typed questions and returns typed answers, so the payload shares no shape with the chat/responses bridge and is relayed verbatim, never translated. Only models whose native protocol is System One are served here; a decision payload submitted on a message endpoint (`/v1/chat/completions`, `/v1/responses`) is likewise relayed verbatim instead of converted. Streaming upstream replies are relayed as-is without reset recovery.
+
+### Compatibility boundaries
+
+Requests using the upstream's native protocol retain provider-specific fields. Requests crossing protocols pass through a common representation; not every option has an equivalent. For example, Chat JSON output constraints and `seed` are not forwarded to Anthropic Messages. Unsupported content or tool types may be rejected.
+
+The gateway exposes the routes listed above. It does not implement embeddings, file uploads, image generation, or Responses retrieval and cancellation. It does not store conversation history; clients must supply the history or use features supported by the actual upstream.
+
+## Routing and models
+
+### Model discovery
+
+The gateway refreshes Zen/Go `/v1/models` and OpenCode's [capability catalog](https://models.opencode.ai/api.json) on the configured interval. Native protocols and model limits are tracked separately for each tier. OpenCode's Zen/Go documentation is a fallback for protocol discovery.
+
+`models.protocols` overrides discovery:
 
 ```json
 {
-  "listen": "127.0.0.1:8080",
-  "server_keys": ["change-this-local-key"],
-  "zen_keys": ["sk-your-zen-key"],
-  "go_keys": [],
-  "anonymous": false,
-  "prefer": "go",
-  "proxyfile": "",
-  "proxies": ["direct"],
-  "upstream": {
-    "zen": "https://opencode.ai/zen",
-    "go": "https://opencode.ai/zen/go"
-  },
-  "retry": {
-    "max_attempts": 3,
-    "timeout_seconds": 300
-  },
   "models": {
     "refresh_seconds": 300,
-    "protocols": {}
-  },
-  "performance": {
-    "max_idle_conns": 2048,
-    "max_idle_conns_per_host": 256,
-    "max_conns_per_host": 0,
-    "idle_conn_timeout_seconds": 120,
-    "connect_timeout_seconds": 5,
-    "failure_cooldown_seconds": 15
-  },
-  "logging": {
-    "level": "info",
-    "ring_size": 2000
-  },
-  "webui": {
-    "enabled": true,
-    "listen": "0.0.0.0:8081",
-    "username": "admin",
-    "password": "change-this-admin-password",
-    "session_ttl_minutes": 720
+    "protocols": {
+      "custom-model": "chat"
+    }
   }
 }
 ```
 
-### 基础字段
+Allowed protocol values are `chat`, `responses`, and `anthropic`. Models using unsupported native protocols are filtered from discovery unless overridden.
 
-| 字段 | 含义 |
-| --- | --- |
-| `listen` | 本地监听地址。默认建议使用 `127.0.0.1:8080`，避免服务直接暴露到公网。 |
-| `server_keys` | 调用本代理时使用的本地 API key 列表。它们只用于本地鉴权，不会发送给 OpenCode。 |
-| `zen_keys` | OpenCode Zen API key 池。允许配置多个 key。 |
-| `go_keys` | OpenCode Zen Go API key 池。没有 Go key 时可以使用空数组。 |
-| `anonymous` | 是否启用 Zen 匿名模式，默认 `false`。启用后模型 ID 包含 `free` 时优先使用 OpenCode 的 `public` 凭证。 |
-| `prefer` | 模型同时存在于 Zen 与 Go 时优先使用的上游，值为 `go` 或 `zen`，默认 `go`。仅存在于某一池时不受影响。 |
-| `proxyfile` | 可选代理池文件路径。相对路径以 `config.json` 所在目录为基准；内容会追加到 `proxies` 并去重。 |
-| `proxies` | 上游代理列表。支持 `direct`、`http://`、`https://`、`socks5://` 和 `socks5h://`。URL 可以包含代理用户名和密码。 |
+Cost, deprecation, and model limits come from the official [OpenCode metadata endpoint](https://models.opencode.ai/api.json), refreshed every 24 hours. OpenCode's capability catalog remains authoritative for context and token limits; metadata `limit.context`, `limit.input`, and `limit.output` fill fields missing from that catalog. These limits are exposed by `/v1/models` as `context_window`/`context_length`, `max_input`, and `max_output` for discovery clients such as CLIProxyAPI and Pi. Metadata requests use a 30-second timeout per HTTP client. Refresh failures retain existing data.
 
-`server_keys` 至少需要一个值。`anonymous` 为 `false` 时，`zen_keys` 和 `go_keys` 至少有一个池不能为空；启用匿名模式后两个上游 key 池可以同时为空。
+Each `/v1/models` entry also carries `cost` (USD per million tokens: `input`, `output`, `cache_read`, `cache_write`, plus OpenClaw's `cacheRead`/`cacheWrite`) when the metadata states a price. Reasoning models list their levels in `reasoning_efforts` and in OpenClaw's `compat.supportedReasoningEfforts`: `minimal` through `max`, capped at the probed ceiling when the model's effort is `auto`. A forced or probed level is reported as `default_reasoning_effort`. Cache prices appear after the next metadata refresh.
 
-### Zen 匿名模式
+### Anonymous access and fallback
 
-OpenCode 客户端在没有配置 Zen key 时使用固定的 `public` 凭证；Zen 服务端将它转换为匿名请求，并按出口 IP 对允许匿名访问的模型限流。本项目使用相同协议：OpenAI/Responses 上游请求发送 `Authorization: Bearer public`，Anthropic 上游请求发送 `x-api-key: public`。
+With `anonymous: true`, either condition makes a model eligible for the anonymous Zen lane:
 
-启用 `anonymous` 后，模型 ID 大小写不敏感地包含 `free` 时优先走匿名 Zen。遇到网络错误、401、403、429 或 5xx 会切换到下一个健康 proxy；429 的 `Retry-After` 只冷却对应 proxy 的匿名通道。匿名阶段最多尝试 `retry.max_attempts` 个不同 proxy，全部失败后若存在真实 `zen_keys`，再以独立的重试预算回退 Zen key 池。其他 4xx 属于确定性的请求错误，不切换 proxy 或 key。
+- Its ID contains `free`, case-insensitively.
+- OpenCode metadata reports zero input and output cost and the model is not deprecated.
 
-`/v1/models` 保持现有模型目录行为，不会因为启用匿名模式而只保留免费模型。匿名模式本身只能为名称包含 `free` 的 Zen 模型建立无 key 路由；其他模型仍需要真实 Zen/Go key。
+Eligibility is a routing decision; the upstream can still reject or rate-limit the request. Anonymous requests use `public` in the upstream authentication header.
 
-### key 与代理分配规则
+The routing sequence is:
 
-只需要直连时使用：
+1. For an eligible model, try up to `performance.max_anonymous_exits` available anonymous proxies once each. Every proxy uses the v2 `/inference` lane; the v1 `/zen` fallback is retired for free models and its call site is commented out.
+2. Try authenticated tiers in `prefer` order, using only tiers with a configured key and a route for that model.
+3. Apply `retry.max_attempts` separately to each authenticated tier.
 
-```json
-"proxies": ["direct"]
-```
+Anonymous attempts are not cut short by `retry.max_attempts`, but all attempts share the request timeout. Network errors, authentication failures, rate limits, and server errors can rotate exits. A request-level `400`/`413`/`422` (for example `context_length_exceeded`) ends the request immediately: another exit or tier cannot change the request. An IP-level abuse `403` blocks only that exit; if every exit is blocked, the gateway stops walking them, and an authenticated Go key can still serve the request.
 
-SOCKS5 代理示例：
+When the free tier is blocked for the whole deployment (an IP-level `403` abuse response), retrying only extends the penalty, so an optional lane-level circuit breaker can stop the probing. With `models.anonymous_backoff` configured, `threshold` consecutive failed anonymous attempts or an all-exits IP block pause the whole anonymous lane for `base_hours`, doubling on every further trip up to `max_hours`. A single non-abuse `403` or `429` does not open the breaker; it counts toward the threshold. While paused, requests skip the lane entirely: no proxy is drawn, no upstream request is made, and routing goes straight to the authenticated tiers. Catalog refreshes and availability probes honour the pause as well. When the window expires one request wins the half-open probe; success closes the breaker and restores the free lane, failure opens the next, longer window. The block is absent, and so the breaker stays off, by default.
 
-```json
-"proxies": ["socks5://127.0.0.1:1080"]
-```
+Requests are encoded for each tier's own protocol. With `performance.first_event_timeout_seconds` enabled, a successful SSE response is held until the first complete data event. A timeout or disconnect before that event uses the existing key/proxy retry budget; comments do not satisfy the timeout. Once released downstream, the stream is never replayed. The default is `0` (disabled); try `15` seconds for upstreams that accept requests but send no events. This bounds the first event, not the first text token, and does not apply to System One. Rotation aliases use their separate `rotation.first_output_seconds` timeout. A recognized stale Responses reasoning reference can trigger one repair pass; selected-key diagnostics never use that replay.
 
-多个代理示例：
+When only anonymous access is configured, `/v1/models` exposes only models eligible for that lane.
 
-```json
-"proxies": [
-  "http://user:password@127.0.0.1:7890",
-  "socks5://127.0.0.1:1080"
-]
-```
+Free models never need a Zen key: with `anonymous: true` they are served by the public lane, and a configured key is only their fallback. To keep keys but expose free models only, set `models.free_only: true`. Paid models then disappear from `/v1/models`, direct requests for them are rejected, and rotation aliases keep only free members; free models may still fall back to the configured keys.
 
-也可以从文本文件加载代理池：
+### WARP egress for free models
+
+`warp.enabled` moves every free-model request on a free lane — the anonymous lane, the free-model fallback through a Zen key, free-model availability probes, and the anonymous catalog refresh — onto a userspace Cloudflare WARP tunnel. Those requests use no proxy, so the free tier sees the WARP exit address instead of a configured node. Go-plan keys and paid models keep their proxy bindings.
+
+The tunnel lives inside the gateway process: it registers a WARP device, speaks WireGuard over UDP to Cloudflare, and terminates in a userspace network stack. It needs no TUN device, root, `NET_ADMIN`, or routing-table change, but the host or container must be able to send UDP to Cloudflare's endpoint (port `2408`). Registration and the `warp=on` trace probe run at startup; if WARP cannot initialize, startup fails instead of silently falling back to proxies. Enabling it through the WebUI is also fail-closed: a bad value returns an error and the previous runtime keeps serving.
+
+`warp.pool_size` (1–32, default `2`) is an upper bound, not a fixed count. The first exit registers synchronously and gates readiness; the pool then registers half of the ceiling (at least one) in the background, so a burst finds warm exits instead of waiting for registrations. The active ring follows concurrency: one exit per in-flight lease plus a spare, never more than the maximum. Surplus exits that stay idle for 60 seconds are retired, so a quiet period scales back down. An exit answered with 429 or 403 is retired immediately and a pre-registered exit takes its place — a free-model request keeps switching to another exit and only returns the last 429 to the client once `retry.max_attempts` is spent — and the retired exit is re-registered in the background right away. Registrations are serialized; Cloudflare's 429/Retry-After answer sets the pacing instead of a fixed delay. If the colo hands out fewer distinct egress blocks than the preload, the pool backs off instead of registering forever, and automatic free-model probes skip a pool without a spare exit and stop the sweep after one probe retires an exit. `warp.stack` selects `ipv6` (default), `ipv4`, or `dual`.
+
+The upstream free quota is scoped to the egress block, so rotation only helps when a replacement leaves from a different one: an IPv6 exit is keyed and cooled by its `/64` for 30 minutes, an IPv4 exit by its `/32`. Cloudflare's WARP IPv4 egress is usually one shared NAT address, which other users routinely exhaust; the IPv6 stack gets an egress derived from the outer WireGuard source. Set `warp.source_ipv6` to an IPv6 prefix routed to the host (usually a `/64`), with the default `ipv6` stack to make every exit bind its own source address from that prefix. The prefix needs `IPV6_FREEBIND` on Linux (the gateway sets it) or addresses already assigned to an interface. Endpoint family is not probed in advance: the handshake tries IPv6 endpoints first and falls back to IPv4 ones when none answer (the exit then egresses from the shared address). Leave `source_ipv6` empty to keep the host's default source address. On networks whose WARP egress pool is saturated every fresh exit can still answer 429; the gateway then churns exits without ever surfacing a 429 before the attempt budget is spent. `/healthz` reports a `warp` block and answers 503 while WARP is enabled but no exit is active; `no_healthy_proxies` only blocks readiness when WARP is off or Go keys need proxies. Diagnostics acquire an exit but never rotate or penalize it. Turning WARP off restores proxy routing for the free lanes.
+
+### Official system prompt
+
+Every shaped free-model request carries the OpenCode CLI's own system prompt — its base instructions, the `<env>` block, and the built-in skill listing — because the free tier validates agent-shaped traffic. The v1 `/zen` lane uses the 1.x tool names; `/inference` and `/zen/go` use the 2.x names. The environment block names the requested model, the gateway's working directory, the platform, and a UTC date.
+
+Injection is protocol-aware: Chat system and developer messages are folded into one leading `system` message, Anthropic receives a `system` value (a string, or a leading text block when the caller sent blocks), and Responses receives `instructions`. A body whose system content already contains the marker `You are opencode, an interactive CLI tool` is passed through, so a client that sends the official prompt never gets a second copy. Free models served by a Zen or Go key receive the same shaping even though they still leave through that tier's proxy.
+
+### Tool shaping
+
+On every shaped free-model request the gateway replaces each named client tool with an opaque wire name, `clint_` plus the first 12 hex characters of the client name's SHA-256 (collisions get a `_2`, `_3`, … suffix), and appends the complete official tool set for the lane: the 1.x definitions (`bash`, `edit`, `glob`, `grep`, `read`, `skill`, `task`, `todowrite`, `webfetch`, `websearch`, `write`) on `/zen`, and the 13-tool 2.x set on `/inference` and `/zen/go`. The digest is not cosmetic: the free tier refuses a shaped body that still carries another client's vocabulary — a Claude Code request that declares both `ReportFindings` and `ScheduleWakeup` is answered with `FreeUsageLimitError`, and removing either name lifts the refusal — so no client tool name reaches the wire. Requests without a `tools` array, with an empty one, or with a legacy `functions` array get the same official set; `tool_choice`, legacy `function_call`, and the tool-call history are rewritten to match. Responses built-in tools and Anthropic server tools are left untouched.
+
+Responses are restored to the names the client declared, for streaming and non-streaming replies, including a Chat tool name split across chunks. If the upstream calls an official tool the client never declared, that name passes through unchanged: the gateway does not replay or hide official tool calls.
+
+### Free model availability
+
+The gateway probes models whose IDs contain `free` (case-insensitive), or whose metadata reports zero input/output cost without deprecation, with a short request using its native protocol. It tries the enabled anonymous lane first and then one configured Zen Key. With `warp.enabled`, every probe lane leaves through WARP instead of a proxy; when no exit can be acquired the probe reports `warp_unavailable` and stays inconclusive. A valid completed response on either lane keeps the model enabled; the model is disabled in discovery and routing only when every attempted lane explicitly reports that the model does not exist or has been retired. Authentication errors, rate limits, timeouts, transport errors, 5xx responses, and malformed replies are inconclusive: they do not create a new disable, and are checked again in one hour. Probe traffic does not alter production key/proxy cooldowns or request statistics. It still reaches the upstream and may consume its free allowance.
+
+System One models use a native `noul` question asking whether 1 + 1 equals 2; they are never sent chat/tool payloads. Model discovery includes `native_protocol` and `supported_endpoints`; rotation aliases are listed only when Go keys and eligible models exist. Legacy v1.3.6 disables are cleared on load and scheduled for immediate recheck because those probes used invalid session IDs.
+
+The intervals are fixed: enabled models are checked every **1 hour**, models confirmed unavailable every **24 hours**. An inconclusive due recheck of a disabled model preserves its original disable reason and schedules another retry in 24 hours. A successful recheck restores the model automatically. The WebUI **Free model availability** page can restore it immediately, which puts the model under manual control: it stays enabled and is excluded from automatic probing, so later probe results cannot overwrite it. Use the per-model **manual/automatic toggle** on the same page to return it to automatic probing; the next scheduler pass then schedules a probe. Records left as `manually_enabled` by older versions migrate to manual control on load. An in-flight probe cannot undo a manual restore. Models without a usable Zen/anonymous lane, or without a supported inference protocol, are skipped.
+
+Manual control also pauses effort discovery for `reasoning.effort=auto`; learned levels stop being forced after two hours without verification. Returning to automatic control allows effort discovery to resume.
+
+State survives restarts in `config.json.<upstream-fingerprint>.availability.json`, separated by the Zen upstream URL. The background scheduler checks for due models once per minute, skips manually controlled models, and probes the rest sequentially, with a 60-second timeout per lane. No channels available means no automatic disable.
+
+Administration endpoints (login required; writes also require CSRF): `GET /api/models/availability`, `POST /api/models/restore` with `{"model":"MODEL_ID"}` (restores and takes manual control), and `POST /api/models/manual` with `{"model":"MODEL_ID","manual":true|false}` to switch between manual and automatic control.
+
+### Sessions and proxies
+
+Keys are initially spread across proxies. Real traffic can trigger proxy checks, key rebinding, and cooldowns. Unhealthy proxies are rechecked every 15 minutes against Cloudflare trace.
+
+A stable session hash selects the preferred key or anonymous proxy. Send an explicit `x-session-id` to separate independent conversations. The gateway also accepts the `x-opencode-session`, `x-session-affinity`, `session_id`, `conversation-id`, and `conversation_id` headers, the `conversation_id` and `metadata.session_id` body fields, and the session ID inside Claude Code's `metadata.user_id`.
+
+Sessions and projects the gateway derives itself are scoped to the caller's server key, so different keys never share an upstream session, preferred key, or anonymous proxy. Official OpenCode sessions (`ses_…`) sent by the client are kept as-is. Derived session ids are salted per process, so restarting the gateway re-mints them instead of resuming the upstream session of the previous run. Without an explicit ID, the system prompt and the first user message are used as a seed. Conversations under the same key that begin with the same system prompt and content can therefore still share affinity; give users who must stay isolated their own server keys. Changing pool membership can change the selected node.
+
+Cooldowns grow exponentially up to eight times `performance.failure_cooldown_seconds`, and a longer `Retry-After` is honored. A configured `models.anonymous_backoff` breaker is a separate lane-level guard: it pauses the whole anonymous lane for hours, while these cooldowns stay per exit and short. If every authenticated key is cooling down, routing may try the key whose cooldown ends first. Anonymous nodes still in cooldown are skipped.
+
+## Configuration reference
+
+See [config.example.json](config.example.json) for a complete starting configuration. JSON supports `//` and `/* ... */` comments; unknown fields and invalid values are rejected.
+
+### Keys, listeners, and routing
+
+| Field                       | Default / requirement                                                       |
+| --------------------------- | --------------------------------------------------------------------------- |
+| `listen`                    | `127.0.0.1:8080`.                                                           |
+| `server_keys`               | At least one local key is required.                                         |
+| `zen_keys`, `go_keys`       | At least one upstream key is required unless anonymous access is enabled.   |
+| `anonymous`                 | `false`.                                                                    |
+| `warp.enabled`              | `false`; free-lane traffic leaves through Cloudflare WARP and no proxy.    |
+| `warp.pool_size`            | `2`; upper bound on WARP exits (half pre-registered in the background; the active ring follows concurrency), 1–32. |
+| `warp.stack`                | `ipv6`; `ipv6`, `ipv4`, or `dual`.                                          |
+| `warp.source_ipv6`          | empty; IPv6 prefix (`/64`) each exit binds its outer source from; requires `stack = "ipv6"`. |
+| `prefer`                    | `go`; accepts `go` or `zen`.                                                |
+| `upstream.zen`              | `https://opencode.ai/zen`.                                                  |
+| `upstream.go`               | `https://opencode.ai/zen/go`.                                               |
+| `upstream.anonymous`        | `https://opencode.ai/inference`; the only anonymous lane (the retired `/zen` fallback is commented out in `anonymousUpstreams`). |
+| `proxies`                   | Falls back to `["direct"]` when both proxy sources are empty.               |
+| `proxyfile`                 | Optional; relative paths resolve beside the configuration file.             |
+| `models.refresh_seconds`    | `300`; minimum 1.                                                           |
+| `models.protocols`          | `{}`; per-model native protocol overrides.                                  |
+| `models.free_only`          | `false`; expose and route only free models, even with Zen or Go keys.       |
+| `models.anonymous_backoff`  | Absent (off); `{threshold, base_hours, max_hours}`, defaulting to `6`, `1`, `24`. |
+| `reasoning.effort`          | Empty (off); `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `none`. |
+| `reasoning.effort_by_model` | `{}`; per-model overrides of `reasoning.effort`.                            |
+
+### Forced thinking level
+
+`reasoning.effort` sets the thinking level used upstream when a request does not
+state one of its own, and `reasoning.effort_by_model` overrides it for the model
+IDs it names. It applies to all three protocols, in either direction of
+conversion, and matters most for cross-protocol traffic: an Anthropic
+`thinking.budget_tokens` can only be approximated by the Chat and Responses
+surfaces, so a forced level reaches a rung that the budget alone cannot express.
 
 ```json
 {
-  "proxyfile": "proxies.txt",
-  "proxies": ["direct"]
+  "reasoning": {
+    "effort": "high",
+    "effort_by_model": { "claude-opus-5": "max" }
+  }
 }
 ```
 
-`proxies.txt` 每行填写一个代理。支持空行、以 `#`、`;` 或 `//` 开头的整行注释，也支持在代理后使用空格加这些标记写行尾注释：
+Explicit client disables remain disabled across protocol conversion: Anthropic
+`thinking.type="disabled"` and Chat/Responses effort `"none"` cannot be re-enabled
+by a configured default.
+
+Levels are reported faithfully in both directions. An explicit
+`output_config.effort` survives conversion instead of being shadowed by a
+`thinking` block, `budget_tokens` keeps its rung (`8192` is `high`, `32000` is
+`xhigh`, so the two stay distinguishable), and the Responses target carries the
+level as `reasoning.effort` rather than dropping it.
+
+The WebUI Configuration Center exposes the same default and per-model fields.
+The management API returns them as `reasoning` from `GET /api/config` and accepts
+the object in `PUT /api/config`; clients that omit the field keep the existing
+value, while sending an empty object clears it.
+
+Proxy entries accept `direct`, `http://`, `https://`, `socks5://`, and `socks5h://`, including URL credentials. The inline list is merged with `proxyfile` and deduplicated in order.
+
+A proxy file contains one entry per line and supports blank lines and comments:
 
 ```text
-# HTTP 代理
+# Primary proxy
 http://user:password@127.0.0.1:7890
-socks5://127.0.0.1:1080  # 备用代理
+socks5://127.0.0.1:1080  # Backup proxy
+direct
 ```
 
-配置中的 `proxies` 会先加载，随后加载 `proxyfile`，重复项只保留第一次出现的位置。如果两个来源都为空，则仍使用 `direct`。`config.json` 本身支持 `//` 单行注释和 `/* ... */` 块注释；引号内的 `https://` 等内容不会被当作注释。
+Comment markers are `#`, `;`, and `//` at the start of a line or after whitespace.
 
-### `upstream`
+#### Rotating proxy pools
 
-| 字段 | 含义 |
-| --- | --- |
-| `upstream.zen` | Zen 上游根地址，通常保持为 `https://opencode.ai/zen`。 |
-| `upstream.go` | Zen Go 上游根地址，通常保持为 `https://opencode.ai/zen/go`。 |
+Suffix an entry with `#pool` (or prefix it with `pool+`) to declare that the endpoint is a rotating proxy pool such as [Resin](https://github.com/Resinat/Resin), where every new TCP connection exits from a different IP:
 
-### `retry`
+```text
+http://127.0.0.1:7890#pool
+socks5://127.0.0.1:1080#pool
+pool+http://127.0.0.1:7891
+```
 
-| 字段 | 含义 |
-| --- | --- |
-| `retry.max_attempts` | 每个请求阶段的最大尝试次数，包含第一次请求。网络错误、认证失败、限流和 5xx 会切换节点；其他 4xx 属于确定性的请求错误，会直接返回而不轮换 key。匿名阶段和随后的 Zen key 回退阶段各自使用该预算。 |
-| `retry.timeout_seconds` | 单个客户端请求的总超时时间，同时用于限制上游响应头等待时间。 |
+A pool entry is handled differently from a static proxy:
 
-流式响应一旦已经向客户端输出数据，就不会切换节点重新生成，避免拼接两个不同的响应。
+| Behavior                  | Static proxy                                                        | `#pool` entry                                                                |
+| ------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Connection reuse          | Keep-alive plus HTTP/2 multiplexing (`performance.*` pool settings) | A fresh TCP + CONNECT tunnel per request (`DisableKeepAlives`, no HTTP/2)    |
+| Failure cooldown          | 15s–120s exponential backoff, inflated by `Retry-After`             | None: the next request simply draws a new exit IP                             |
+| Health eviction           | Marked unhealthy, keys rebound, rechecked every 15 minutes          | Never evicted; the health check is skipped entirely                           |
+| Anonymous lane retries    | One visit per exit, up to `performance.max_anonymous_exits` exits   | Up to `retry.max_attempts`, cycling the pool entry                            |
 
-### `models`
+Use it when the endpoint behind the URL already performs the rotation and the pool's own exit IPs are individually rate-limited or flaky; the gateway then treats each attempt as a fresh endpoint instead of pinning the conversation to one exit. A single `#pool` entry is enough — you no longer need to list dozens of exits. Static entries keep the pooling behavior described below.
 
-| 字段 | 含义 |
-| --- | --- |
-| `models.refresh_seconds` | 重新读取 Zen 和 Go 模型列表的间隔秒数。两个列表会并发刷新。 |
-| `models.protocols` | 手动指定模型的原生协议。值只能是 `chat`、`responses` 或 `anthropic`。通常保持为空。 |
+### Timeouts and connection pools
 
+| Field                                   | Default | Meaning                                                |
+| --------------------------------------- | ------- | ------------------------------------------------------ |
+| `retry.max_attempts`                    | `3`     | Attempts per authenticated tier, including the first.  |
+| `retry.timeout_seconds`                 | `300`   | Total inference timeout, including stream consumption. |
+| `performance.attempt_timeout_seconds`   | `0`     | Whole-attempt bound; 0 uses the request timeout.       |
+| `performance.max_anonymous_exits`       | `8`     | Distinct static proxy exits per anonymous request.     |
+| `performance.free_tier_block_seconds`   | `900`   | Cool-down for an exit the free tier flagged.           |
+| `performance.connect_timeout_seconds`   | `5`     | Connection establishment timeout.                      |
+| `performance.failure_cooldown_seconds`  | `15`    | Base failure cooldown.                                 |
+| `performance.max_idle_conns`            | `2048`  | Idle connection limit per proxy transport.             |
+| `performance.max_idle_conns_per_host`   | `256`   | Idle connection limit per host and transport.          |
+| `performance.max_conns_per_host`        | `0`     | Connection limit per host; 0 is unlimited.             |
+| `performance.idle_conn_timeout_seconds` | `120`   | Idle connection lifetime.                              |
 
-模型协议覆盖示例：
+The per-attempt header timeout is capped by the request timeout. Set it below the total timeout if a slow upstream should leave time for fallback. Expired request contexts stop further attempts without penalizing unused keys or proxies.
+
+### Logging and management
+
+| Field                         | Default / requirement                                         |
+| ----------------------------- | ------------------------------------------------------------- |
+| `logging.level`               | `info`; accepts `debug`, `info`, `warn`, `error`.             |
+| `logging.ring_size`           | `2000`; range 100–50,000.                                     |
+| `logging.dump_request_bodies` | `false`. Requires `debug` logging to emit outbound bodies.    |
+| `webui.enabled`               | `false` when omitted; the example sets it to `true`.          |
+| `webui.listen`                | `0.0.0.0:8081`.                                               |
+| `webui.username`              | Required when the WebUI is enabled; the example uses `admin`. |
+| `webui.password`              | Bootstrap password with a minimum length of 10.               |
+| `webui.password_hash`         | Generated Argon2id hash; replaces the plaintext password.     |
+| `webui.session_ttl_minutes`   | `720`; range 5–10,080.                                        |
+
+On startup, a bootstrap password is hashed and removed from the configuration. The backup containing that bootstrap plaintext is deleted. Keep configuration files and backups private: upstream keys and proxy credentials remain necessary configuration secrets.
+
+Body dumps are opt-in and capped at 64 KiB per prepared body. Configured secrets are redacted, but conversation content may still be sensitive.
+
+## WebUI and diagnostics
+
+The management listener serves the UI and `/api/*` routes. Authentication uses one administrator account, server-side sessions, HttpOnly/SameSite cookies, CSRF checks for writes, and login throttling.
+
+| Management route                                 | Purpose                                                               |
+| ------------------------------------------------ | --------------------------------------------------------------------- |
+| `POST /api/auth/login`                           | Log in and obtain a session cookie and CSRF token.                    |
+| `GET /api/auth/session`, `POST /api/auth/logout` | Inspect or end the session.                                           |
+| `GET /api/config`, `PUT /api/config`             | Read masked configuration or apply changes.                           |
+| `POST /api/config/reload`                        | Reload the file from disk.                                            |
+| `POST /api/config/reveal`                        | Reveal configured secrets after password verification.                |
+| `PUT /api/account`                               | Update credentials after password verification; invalidates sessions. |
+| `GET /api/monitor`                               | Request, token, upstream, and resource statistics.                    |
+| `GET /api/debug/models`                          | Model routes, key fingerprints, and metadata diagnostics.             |
+| `POST /api/debug/inference`                      | Run a Playground request.                                             |
+| `GET /api/logs`, `GET /api/logs/stream`          | Recent logs or a live SSE subscription.                               |
+
+Playground requests require a session and `X-CSRF-Token` and are limited to 12 per minute per client IP:
 
 ```json
-"protocols": {
-  "custom-model": "chat"
+{
+  "protocol": "chat",
+  "key": { "mode": "auto" },
+  "request": {
+    "model": "MODEL_ID",
+    "messages": [{ "role": "user", "content": "Hello" }]
+  }
 }
 ```
 
-模型同时存在于 Zen 与 Go 时按 `prefer` 配置选择：值为 `go` 时优先 Go，值为 `zen` 时优先 Zen（默认 `go`）。仅存在于某一池时才使用该池的 key。
+The server forces `stream: false`. Use `{"mode":"selected","tier":"zen","id":"KEY_FINGERPRINT"}` to test a specific key from `/api/debug/models`. A selected request makes at most one upstream attempt, without anonymous access, key rotation, tier fallback, or reasoning replay.
 
-### Thinking 工具历史兼容
+**Both automatic and selected diagnostics preserve production key cooldowns, failure counts, proxy health, and bindings.** They still make real upstream requests, can consume provider quota, and appear in monitoring.
 
-所有请求都会经过同一个上游请求准备流程，同协议转发和跨协议转换不再使用两套分支。通过 Chat Completions 或 Anthropic Messages API 调用 DeepSeek、Kimi/Moonshot 或 MiMo 模型时，代理会按上游的目标协议规范化 assistant 工具历史：Chat 补全缺失或空的 `reasoning_content`；Anthropic 保留有效 thinking 文本、为缺失或空的 thinking 补充兼容占位内容、将 `redacted_thinking` 转为普通 thinking，并移除这些兼容端点不接受的 `signature`。显式启用 reasoning/thinking 的别名模型也会启用该处理，普通非 reasoning 请求不会被修改。
+After execution, the management endpoint returns HTTP 200 with the actual result in `ok`, `http_status`, `request_id`, `route`, and `response`. Selected-key results also include `selected_key` and `key_test`: `usable`, `rejected`, `rate_limited`, `transport_error`, `upstream_error`, `request_error`, or `unavailable`. Invalid management input, authentication, CSRF, and throttling retain their own HTTP error statuses.
 
-### `performance`
+### Interface language
 
-| 字段 | 含义 |
-| --- | --- |
-| `performance.max_idle_conns` | 所有上游连接池允许保留的最大空闲连接数。 |
-| `performance.max_idle_conns_per_host` | 每个上游主机允许保留的最大空闲连接数。 |
-| `performance.max_conns_per_host` | 每个主机的最大并发连接数。`0` 表示不设置上限。 |
-| `performance.idle_conn_timeout_seconds` | 空闲连接在连接池中保留的时间。 |
-| `performance.connect_timeout_seconds` | 与上游或代理建立 TCP 连接的超时时间。 |
-| `performance.failure_cooldown_seconds` | 连接失败、认证失败、限流或 5xx 后节点的基础冷却时间。连续失败会指数增加冷却时间。 |
+The WebUI loads its translations from `webui/js/i18n.js`. It ships with **简体中文** (default), **English**, **Tiếng Việt**, and **Italiano**. The original Simplified Chinese copy lives in `index.html` and `webui/js/` and stays the fallback for every string without a translation, so adding a language never rewrites the original.
 
-### `logging`
+- The selector sits in the topbar, and on the login card.
+- The choice is stored in `localStorage` under `opencode2api.ui.lang`.
+- Switching re-renders both static text (`data-i18n`, `data-i18n-attr`) and JavaScript-generated text without reloading the page.
+- Dates and times follow the selected locale as well.
 
-| 字段 | 含义 |
-| --- | --- |
-| `logging.level` | 日志级别，支持 `debug`、`info`、`warn` 和 `error`，可通过 WebUI 热切换。 |
-| `logging.ring_size` | WebUI 最近日志环容量，范围 100–50000，默认 2000。stdout 不受此容量限制。 |
+To add a language, add one block to `DICTIONARY` in `webui/js/i18n.js`, then register its code in `SUPPORTED`, `LABELS`, `FLAGS`, and `DATE_LOCALES`, and add it to the `browserLocale` detection chain.
 
-每条 stdout 日志都是单行 JSON，包含时间、级别、组件、事件以及适用的 request ID、模型、tier、状态码、耗时和重试次数。日志不会输出完整上游 key、本地 key、Authorization、Cookie、代理认证信息或请求消息正文。
+### Saving and reloading
 
-### `webui`
+The server validates a candidate configuration and builds its replacement gateway before saving and switching. Failed validation or persistence leaves the active gateway in place. Requests already running continue on their original gateway.
 
-| 字段 | 含义 |
-| --- | --- |
-| `webui.enabled` | 是否在独立端口启动管理服务。旧配置未包含该段时默认关闭。 |
-| `webui.listen` | 管理服务监听地址，示例为 `0.0.0.0:8081`。 |
-| `webui.username` | 单一管理员账号。 |
-| `webui.password` | 仅用于首次初始化的明文密码，至少 10 个字符；启动后自动删除。 |
-| `webui.password_hash` | 自动生成的 Argon2id 哈希，不应手动编辑，也不会由 WebUI API 返回。 |
-| `webui.session_ttl_minutes` | 登录 session 有效时间，范围 5–10080 分钟。 |
+Keys, proxies, upstream URLs, retry settings, model settings, logging, and routing preferences apply to new requests immediately. Changes to `listen`, `webui.listen`, or `webui.enabled` require a process restart. Saved JSON is normalized; comments are not retained.
 
-WebUI 中普通配置响应只包含 key 尾码/指纹及脱敏 proxy。需要查看完整值时必须再次输入管理密码，敏感响应禁止浏览器缓存。
+## Monitoring and persistence
 
-### 配置保存与热重载
+Request outcomes describe the completed inference. A failed SSE response or truncated stream counts as an error even when HTTP 200 was already sent; its outcome is `stream_error`. Client cancellations are recorded as `client_canceled`. The WebUI displays those outcomes alongside the HTTP status.
 
-WebUI 保存时先解析并验证完整候选配置、创建新的连接池和 Gateway，然后写入临时文件、保留 `config.json.bak` 并替换 `config.json`，最后原子切换新请求使用的运行实例。写入或初始化失败时旧实例继续工作；切换前已开始的请求不会中断。
+Upstream **attempt** records measure the HTTP exchange through receipt of response headers. Their success and latency are separate from completion of the full JSON body or stream.
 
-keys、proxy、上游、重试、模型、性能、优先 tier 和日志级别会立即生效。`listen`、`webui.listen` 与 `webui.enabled` 会保存但需要重启进程。WebUI 也提供“从磁盘重载”，外部编辑后的配置仍会经过相同的验证与回滚流程。保存后的 JSON 会被规范化，原有注释不会保留。
+Token statistics use reported usage only. Input tokens include cache reads and writes; cached tokens separately count cache reads. Missing usage is not estimated, and coverage shows how many routed inference requests reported usage. `usage.server_keys` splits requests and tokens by the local server key the caller authenticated with (its fingerprint, as shown in `/api/api-keys`); Playground traffic is counted under `playground`.
 
+| Data                                                      | Storage / retention                                                                          |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Sessions, metrics, token totals, latest Playground result | Process memory; cleared on restart.                                                          |
+| Request and attempt details                               | Recent hour, capped at 10,000 requests and 20,000 attempts; API returns at most 500 of each. |
+| Live log ring                                             | Process memory; size set by `logging.ring_size`.                                             |
+| Structured logs                                           | JSON on stdout; collect externally for durable history.                                      |
+| Configuration and previous version                        | `config.json` and `config.json.bak`.                                                         |
+| Model directory cache                                     | `config.json.models.catalog.json`.                                                           |
+| Price/deprecation cache                                   | `config.json.models.dev.json`.                                                               |
 
-## 会话 ID
+Cache filenames are based on the actual configuration path. Lifetime counters mean the current process lifetime. Instances do not share sessions or monitoring state.
 
-代理会为上游添加 OpenCode 使用的 `User-Agent`、`x-opencode-client`、`x-opencode-session`、`x-opencode-request` 和 `x-opencode-project` 请求头。
+### Health checks
 
-- 每个请求使用不同的 `x-opencode-request`，同一次请求的重试保持不变。
-- 优先使用客户端提供的 `x-opencode-session`、`x-session-id`、`conversation-id`、`conversation_id` 或 `metadata.session_id` 生成会话 ID。
-- 没有显式会话标识时，使用第一条用户消息生成稳定会话 ID，使同一段多轮对话保持一致。
-- 如果两个独立会话的第一条消息完全相同，建议由客户端发送不同的 `x-session-id`，以确保两个会话严格分离。
+`/healthz` does not increment monitoring counters or trigger network requests. It reports resource counts without keys or proxy addresses.
 
-## 致谢
+- HTTP 503: initial catalog pending, no models routable with the current configuration, or no healthy proxies.
+- HTTP 200: ready, including when a usable catalog cache is stale. In that case the model status is `stale` and overall status is `degraded`.
 
-感谢 [LINUX DO](https://linux.do) 社区一直以来的支持。
+The staleness threshold is twice `models.refresh_seconds`, with a minimum of 60 seconds. Readiness is a discovery and resource check; it does not verify that an upstream key will accept the next inference.
+
+## Development
+
+Go source is organized into packages by responsibility. The command wires the service together; implementation packages live under `internal/`.
+
+```text
+cmd/
+  opencode2api/main.go    CLI flags, startup, and graceful shutdown
+internal/
+  admin/                 Management API, login sessions, and Playground
+  buildinfo/             Version shared by health and management endpoints
+  config/                Configuration, persistence, passwords, and redaction
+  gateway/               HTTP routing, retries, pools, refresh, and runtime
+  httpx/                 Shared HTTP responses, body handling, and headers
+  identity/              Request IDs and session affinity
+  jsonutil/              JSON access and decoding helpers
+  models/                Model catalog, capabilities, pricing, and caches
+  protocol/              Request/response conversion and SSE parsing/output
+  telemetry/             Request tracking, metrics, logs, and recovery
+webui/
+  embed.go               Embeds the static assets into the executable
+  index.html             Page structure
+  css/                   Design tokens, base styles, components and page layouts
+  js/                    ES modules: shell, i18n, shared helpers and one module per page
+```
+
+Suggested reading order:
+
+1. [Command entry](cmd/opencode2api/main.go) → [runtime management](internal/gateway/runtime.go) → [HTTP handlers](internal/gateway/gateway.go).
+2. [Upstream attempts](internal/gateway/upstream.go) and [model routing](internal/models/catalog.go) explain how a request reaches a provider.
+3. [Request conversion](internal/protocol/request.go), [response conversion](internal/protocol/response.go), and [stream transport](internal/protocol/stream.go) cover protocol behavior.
+4. [Management routes](internal/admin/server.go) and [WebUI logic](webui/js/main.js) cover configuration and diagnostics.
+
+Run Go formatting, analysis, and the command build:
+
+```bash
+gofmt -w cmd internal webui
+go vet ./...
+go build -o opencode2api ./cmd/opencode2api
+```
+
+For local development, start the service with `go run ./cmd/opencode2api -config config.json`. Release builds still inject the version with `-ldflags "-X main.version=vX.Y.Z"`.
+
+Node.js is only needed for the WebUI JavaScript syntax check:
+
+```bash
+for f in webui/js/*.js webui/js/pages/*.js; do node --input-type=module --check < "$f"; done
+```
+
+`.editorconfig`, `.gitattributes`, and Go formatting standardize the source. CI runs `go vet` and builds with Go 1.24 and stable Go on Linux/Windows, plus Go formatting, WebUI syntax, and entrypoint shell syntax checks. Release archives include all four READMEs.
+
+## Troubleshooting
+
+| Symptom                              | Check                                                                                     |
+| ------------------------------------ | ----------------------------------------------------------------------------------------- |
+| API returns 401                      | Use a configured local `server_keys` value.                                               |
+| Health remains `starting`            | Inspect catalog refresh logs and outbound connectivity; add protocol overrides if needed. |
+| No models are exposed                | Check configured tiers, anonymous eligibility, and native protocol support.               |
+| Requests return 502/504              | Inspect upstream attempts, credentials, proxies, and total/per-attempt timeouts.          |
+| HTTP 200 but generation failed       | Inspect the SSE error event and request outcome, not only HTTP status.                    |
+| Host edits have no effect in Docker  | The active file is in the state volume; import it again or use the WebUI.                 |
+| Container ports are unreachable      | Check listener addresses, published ports, and the active volume configuration.           |
+| Monitoring disappeared after restart | Monitoring is stored only in memory; collect stdout logs externally.                      |
+
+## Acknowledgements
+
+Thanks to the [LINUX DO](https://linux.do) community for its support.
+
+### Adaptive reasoning effort
+
+Set `reasoning.effort` (or a per-model override) to `auto` to use the highest effort successfully validated by the free-model probe. Existing concrete levels retain their meaning and client-specified effort takes precedence. No model-name allowlist is maintained.
+
+After a baseline succeeds, reasoning-capable models are probed in `max`, `xhigh`, `high`, `medium`, `low`, `minimal` order. Only an explicit reasoning-parameter rejection advances to a lower level. Transient failures stop the search and cannot be interpreted as a lower capability ceiling. If every level is rejected, no reasoning override is injected.
+
+Observations are persisted by upstream URL, model and native protocol, displayed in the availability page, and used for at most two hours. Active probes cover only free Zen/anonymous models; Go/paid models, unknown capabilities and unverified levels receive no automatic override. Setting `auto` does not expand the probe scope or guarantee that upstreams enforce every accepted field. Probing may require several small requests per model and uses upstream allowance.
+
+## License
+
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This project is free software: you may redistribute and modify it under the GNU General Public License as published by the Free Software Foundation, either version 3 or (at your option) any later version. It is distributed without any warranty. See [LICENSE](LICENSE) for the full terms.
+
